@@ -1354,6 +1354,9 @@ impl Life {
             Command::UnlockPin(_, _, reply) => {
                 let _ = reply.try_send(Err(not_yet("SIM PIN")));
             }
+            Command::SetSleepMute(_, reply) => {
+                let _ = reply.try_send(Ok(()));
+            }
             Command::SetData(enabled, reply) => {
                 d.settings.data_enabled = enabled;
                 d.save(config::DATA_ENABLED, enabled.into());
