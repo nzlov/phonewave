@@ -35,11 +35,14 @@ use futures_lite::{StreamExt, future};
 use serde_json::Value as Json;
 use tone_decoder::Tone;
 use zbus::Connection;
-use zbus::zvariant::Value;
+use zbus::zvariant::{OwnedValue, Value};
 
-use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
+use bus::{
+    CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Sims1Proxy,
+    Voice1Proxy,
+};
 use denial::SettingsWatch;
-use denial_sounds::player::{Player, Role, Sound, restore};
+use denial_sounds::player::{FOLLOW, Player, Role, Sound, restore};
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -67,6 +70,8 @@ enum Event {
     RunsOut,
     /// Denial's settings changed while a call rings.
     Settings,
+    /// The ringtone follows the output.
+    Follow,
     /// Retry restoring the output sink once `callaudio` returns to HiFi.
     RestoreSink,
     /// SIGTERM or SIGINT received: clean up and exit.
@@ -79,7 +84,7 @@ struct Posted {
     /// dmail's id of the call.
     call: u8,
     /// What it says, to post again only when that changes.
-    body: &'static str,
+    body: String,
 }
 
 /// An output that could not be put back yet.
@@ -166,7 +171,7 @@ async fn run() -> zbus::Result<()> {
     let mut built_in = BuiltIn::default();
     // Active ringtone audio playback while a call rings.
     let mut ringer: Option<Player> = None;
-    // If `callaudio` switched profiles before we restored the boosted sink,
+    // If `callaudio` switched profiles before we put the output back,
     // restore it once all calls have ended.
     let mut pending_restore: Option<PendingRestore> = None;
     let mut calls_active = false;
@@ -262,6 +267,11 @@ async fn run() -> zbus::Result<()> {
                     );
                 }
             }
+            Event::Follow => {
+                if let Some(active) = ringer.as_mut() {
+                    active.set_volume(Role::Ringtone.volume(&denial::settings()));
+                }
+            }
             Event::RestoreSink => {
                 if let Some(mut again) = pending_restore.take()
                     && !restore()
@@ -312,6 +322,13 @@ async fn run() -> zbus::Result<()> {
                 _ => future::pending().await,
             }
         };
+        let follow = async {
+            if ringer.is_none() {
+                return future::pending().await;
+            }
+            Timer::after(FOLLOW).await;
+            Some(Event::Follow)
+        };
         let restore_due = async {
             match (!calls_active, pending_restore.as_ref()) {
                 (true, Some(again)) => {
@@ -344,7 +361,7 @@ async fn run() -> zbus::Result<()> {
             }
         };
 
-        let timers = future::or(runs_out, restore_due);
+        let timers = future::or(runs_out, future::or(follow, restore_due));
         let external = future::or(settings_changed, stopped);
         event = match future::or(next, future::or(timers, external)).await {
             Some(event) => event,
@@ -536,6 +553,28 @@ async fn name_of(voice: &Voice1Proxy<'_>, number: &str) -> Option<String> {
     future::or(on_sim, too_late).await
 }
 
+/// The slot of the SIM `call` is on, while two SIMs are used; None with one,
+/// whose name says nothing.
+async fn sim_of(voice: &Voice1Proxy<'_>, call: u8) -> Option<u8> {
+    let sims = Sims1Proxy::new(voice.inner().connection()).await.ok()?;
+    if !two_used(&sims.sims().await.ok()?) {
+        return None;
+    }
+    let slots = voice.inner().get_property::<HashMap<u8, u8>>("CallSlots");
+    slots.await.ok()?.get(&call).copied()
+}
+
+/// Whether two of dmail's SIMs can take calls.
+fn two_used(sims: &[HashMap<String, OwnedValue>]) -> bool {
+    let used = |sim: &&HashMap<String, OwnedValue>| {
+        let state = sim
+            .get("State")
+            .and_then(|state| <&str>::try_from(state).ok());
+        !matches!(state, None | Some("disabled" | "no-sim"))
+    };
+    sims.iter().filter(used).count() > 1
+}
+
 /// Shows the call that matters, in place of the last notification: one
 /// ringing here first, else the one going on. Closes it once there is none.
 async fn post(
@@ -568,6 +607,10 @@ async fn post(
         "held" => words.tr("On hold"),
         _ => words.tr("Ongoing call"),
     };
+    let body = match sim_of(voice, *call).await {
+        Some(slot) => format!("{body} · {} {slot}", words.tr("SIM")),
+        None => body.to_owned(),
+    };
     let same = posted.as_ref().filter(|p| p.call == *call);
     if same.is_some_and(|p| p.body == body) {
         return posted;
@@ -597,7 +640,7 @@ async fn post(
     let replaces = posted.as_ref().map_or(0, |p| p.id);
     let name_of_app = desktop_entry(&app).map(|entry| entry.0).unwrap_or_default();
     match notifications
-        .notify(&name_of_app, replaces, "", &name, body, actions, hints, -1)
+        .notify(&name_of_app, replaces, "", &name, &body, actions, hints, -1)
         .await
     {
         Ok(id) => Some(Posted {
@@ -709,6 +752,19 @@ mod tests {
 
     fn chosen(settings: Json) -> Option<Chosen> {
         chosen_tone(&settings, None)
+    }
+
+    #[test]
+    fn a_sim_is_named_only_beside_another_in_use() {
+        let sim = |state: &'static str| {
+            let state = OwnedValue::try_from(Value::from(state)).unwrap();
+            HashMap::from([("State".to_owned(), state)])
+        };
+        assert!(two_used(&[sim("registered"), sim("searching")]));
+        assert!(!two_used(&[sim("registered"), sim("disabled")]));
+        assert!(!two_used(&[sim("no-sim"), sim("registered")]));
+        assert!(!two_used(&[sim("registered")]));
+        assert!(!two_used(&[]));
     }
 
     #[test]

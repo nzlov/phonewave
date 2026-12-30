@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
@@ -18,16 +19,17 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
-use crate::config::{self, Device, Qmap, Settings};
+use crate::config::{self, Device, Qmap, SIM_SLOTS, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
-use crate::phonebook::Phonebook;
+use crate::phonebook::{self, Phonebook};
 use crate::place::{self, Place};
 use crate::qmi::{self, Client, Message, service};
 use crate::qrtr::{Addr, Event as QrtrEvent, Lookup, Service};
 use crate::sim::{self, Pin};
-use crate::sms::store::Store;
+use crate::sms::store::{Outgoing, Store};
 use crate::sms::{pdu, wms};
+use crate::subscription::{self, Subscription};
 use crate::{apn, data, location, locked, modem, network, nmea, resolved, voice, xtra};
 
 const SETUP: &str = "/usr/lib/dmail/modem-setup";
@@ -57,6 +59,9 @@ const MUX_ID: u8 = 1;
 const ROUTE_METRIC: u32 = 10000;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// How long a new main SIM looks for 4G and 5G alone. It attaches in 2 to 3 s
+/// where there is any.
+const FAST_WAIT: Duration = Duration::from_secs(10);
 /// How long the radio stays off when it restarts.
 const RADIO_OFF: Duration = Duration::from_secs(2);
 /// The modem's message format for GSM/UMTS point-to-point SMS.
@@ -96,10 +101,10 @@ pub struct Daemon<'a> {
 
 enum Event {
     Uim(Message),
-    Nas(Message),
+    Nas(Subscription, Message),
     Wds(Message),
-    Wms(Message),
-    Voice(Message),
+    Wms(Subscription, Message),
+    Voice(Subscription, Message),
     Gnss(Message),
     /// The modem registered its GNSS engine after dmail looked for it.
     GnssUp(Addr),
@@ -109,6 +114,8 @@ enum Event {
     Command(Command),
     ModemGone,
     Retry,
+    /// `Life::fast_until` came.
+    FastEnded,
     Stop,
 }
 
@@ -212,9 +219,6 @@ impl Daemon<'_> {
                 Idle::Stop => return false,
             };
             match command {
-                Command::UnlockPin(_, reply) => {
-                    let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
-                }
                 Command::SetData(enabled, reply) => {
                     self.settings.data_enabled = enabled;
                     self.save(config::DATA_ENABLED, enabled.into());
@@ -237,23 +241,21 @@ impl Daemon<'_> {
                     log("starting the modem over, as asked");
                     return true;
                 }
-                Command::Reconnect(reply) | Command::RestartRadio(reply) => {
+                Command::UnlockPin(_, _, reply)
+                | Command::SetSimSlot(_, reply)
+                | Command::SetSimEnabled(_, _, reply)
+                | Command::Reconnect(reply)
+                | Command::RestartRadio(reply)
+                | Command::SetPreferredMode(_, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
-                Command::SetSimSlot(slot, reply) => {
-                    self.set_sim_slot(slot);
-                    let _ = reply.try_send(Ok(()));
-                    let props = ModemProps {
-                        state: "failed".into(),
-                        ..ModemProps::starting(slot)
-                    };
-                    self.publish_modem(&props);
-                }
+                Command::SetCallSlot(slot, reply) => self.set_call_slot(slot, reply),
+                Command::SetMessageSlot(slot, reply) => self.set_message_slot(slot, reply),
                 Command::SetDeliveryReports(enabled, reply) => {
                     self.set_delivery_reports(enabled, reply).await;
                 }
                 Command::Send(id) => fail_send(&self.bus, &self.store, id).await,
-                Command::Dial(_, reply) => {
+                Command::Dial(_, _, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
                 Command::Answer(_, reply)
@@ -282,9 +284,34 @@ impl Daemon<'_> {
         }
     }
 
-    pub(crate) fn set_sim_slot(&mut self, slot: u8) {
+    fn set_sim_slot(&mut self, slot: u8) {
         self.settings.sim_slot = slot;
         self.save(config::SIM_SLOT, slot);
+    }
+
+    /// The SIM in `slot` is not used; 0 for none.
+    fn set_sim_off(&mut self, slot: u8) {
+        self.settings.sim_off = slot;
+        self.save(config::SIM_OFF, slot);
+    }
+
+    pub(crate) fn set_call_slot(&mut self, slot: u8, reply: Reply) {
+        self.settings.call_slot = slot;
+        self.save(config::CALL_SLOT, slot);
+        self.publish_slots();
+        let _ = reply.try_send(Ok(()));
+    }
+
+    pub(crate) fn set_message_slot(&mut self, slot: u8, reply: Reply) {
+        self.settings.message_slot = slot;
+        self.save(config::MESSAGE_SLOT, slot);
+        self.publish_slots();
+        let _ = reply.try_send(Ok(()));
+    }
+
+    fn publish_slots(&self) {
+        self.bus
+            .publish_slots(self.settings.call_slot, self.settings.message_slot);
     }
 
     pub(crate) async fn set_delivery_reports(&mut self, enabled: bool, reply: Reply) {
@@ -331,7 +358,8 @@ impl Daemon<'_> {
 
     /// One life of a QMI modem.
     async fn life_qmi(&mut self) -> Result<End, String> {
-        let mut props = ModemProps {
+        self.bus.publish_other_sim(None);
+        let props = ModemProps {
             last_reject: self.bus.last_reject(),
             radio_powered: self.settings.radio_enabled,
             state: if self.settings.radio_enabled {
@@ -353,12 +381,23 @@ impl Daemon<'_> {
         let m = Modem {
             dms: client(service::DMS)?,
             uim: client(service::UIM)?,
-            nas: client(service::NAS)?,
             wds: client(service::WDS)?,
-            wms: client(service::WMS)?,
             dpm: client(service::DPM)?,
             wda: client(service::WDA)?,
+            services: found.clone(),
+        };
+        let mut main = Line {
+            sub: Subscription::First,
+            uim: m.uim.clone(),
+            dms: m.dms.clone(),
+            nas: client(service::NAS)?,
+            wms: client(service::WMS)?,
             voice: client(service::VOICE)?,
+            sim: Sim::Missing,
+            props,
+            mcc: None,
+            phonebook: None,
+            _tasks: Vec::new(),
         };
         // Watched from here on: the modem can go away while it comes up.
         let (tx, rx) = async_channel::unbounded();
@@ -366,25 +405,27 @@ impl Daemon<'_> {
         let crash = watch_crash(self.ex, tx.clone());
         let gone = async {
             let _ = rx.recv().await;
-            Ok(false)
+            Ok(None)
         };
         let radio_enabled = self.settings.radio_enabled;
+        let preferred_mode = network::PreferredMode::from_code(self.settings.preferred_mode);
         let up = async {
-            when_ready(|| configure(&m, radio_enabled))
+            when_ready(|| configure(&m, &main, radio_enabled, preferred_mode))
                 .await
-                .map(|()| true)
+                .map(Some)
                 .map_err(|(step, e)| format!("{step}: {e}"))
         };
-        if !future::or(up, gone).await? {
+        let Some(has_nr) = future::or(up, gone).await? else {
             return Ok(End::ModemGone);
+        };
+        if has_nr {
+            main.props.preferred_mode = preferred_mode.as_str().into();
         }
 
+        main.follow(self.ex, &tx);
         let mut tasks = vec![
             forward(self.ex, m.uim.clone(), Event::Uim, tx.clone()),
-            forward(self.ex, m.nas.clone(), Event::Nas, tx.clone()),
             forward(self.ex, m.wds.clone(), Event::Wds, tx.clone()),
-            forward(self.ex, m.wms.clone(), Event::Wms, tx.clone()),
-            forward(self.ex, m.voice.clone(), Event::Voice, tx.clone()),
             watch,
             crash,
         ];
@@ -394,58 +435,67 @@ impl Daemon<'_> {
             Ok(routes) => tasks.push(watch_routes(self.ex, routes, tx)),
             Err(e) => log(format!("following routes: {e}")),
         }
+        // A modem that runs one subscription refuses the question.
+        let asked = when_ready(|| async {
+            let standby = subscription::dual_standby(&main.nas).await;
+            standby.map_err(|e| ("dual standby", e))
+        });
+        let dual = match asked.await {
+            Ok(_) => true,
+            Err((_, e)) => {
+                log(format!("one SIM at a time: {e}"));
+                false
+            }
+        };
         let mut life = Life {
             m,
+            main,
+            second: None,
+            dual,
+            rearrange: false,
             netlink: Netlink::new().map_err(|e| format!("rtnetlink: {e}"))?,
             endpoint: self.device.endpoint()?,
             qmap: self.device.data.qmap().ok_or("qmap is \"v4\" or \"v5\"")?,
-            sim: Sim::Missing,
             attached: false,
-            mcc: None,
             port_ready: false,
             apn: None,
             session: None,
             retry: FIRST_RETRY,
             retry_at: None,
+            fast_until: None,
             refused: false,
             dns: Vec::new(),
             dns_default: None,
+            family: data::IPV4,
             calls: Vec::new(),
             ims: Registration::Off,
             gnss: None,
             events,
-            phonebook: None,
             _tasks: tasks,
         };
         life.find_gnss(self).await;
 
         // A SIM that cannot be opened yet is tried again on its next status
         // indication.
-        if let Err(e) = life.open_sim(self, &mut props).await {
-            log(e);
-        }
-        if life.sim == Sim::Ready {
-            life.open_phonebook(self);
-            life.read_number(&mut props).await;
-        }
-        life.refresh_network(self, &mut props).await;
-        if life.sim == Sim::Ready {
-            life.import_stored(self).await;
-        }
-        life.connect(self).await;
+        let second = match life.open_main(self).await {
+            Ok(second) => second,
+            Err(e) => {
+                log(e);
+                None
+            }
+        };
+        life.start_main(self).await;
         if let Some(task) = life.start_ims(self, ims_tx).await {
             life._tasks.push(task);
         }
         // Calls already running when dmail started.
-        match voice::calls(&life.m.voice).await {
-            Ok(calls) => life.update_calls(self, calls).await,
-            Err(e) => log(format!("calls: {e}")),
-        }
+        life.read_calls(self, Subscription::First).await;
+        life.run_second(self, second).await;
 
         let end = loop {
             let commands = &self.commands;
             let signals = &mut self.signals;
-            let retry_at = life.retry_at;
+            let (retry_at, fast_until) = (life.retry_at, life.fast_until);
             let event = future::or(
                 future::or(
                     async { rx.recv().await.unwrap_or(Event::ModemGone) },
@@ -456,24 +506,18 @@ impl Daemon<'_> {
                         signals.next().await;
                         Event::Stop
                     },
-                    async {
-                        match retry_at {
-                            Some(at) => Timer::at(at).await,
-                            None => future::pending::<Instant>().await,
-                        };
-                        Event::Retry
-                    },
+                    future::or(at(retry_at, Event::Retry), at(fast_until, Event::FastEnded)),
                 ),
             );
             match event.await {
-                Event::Uim(msg) => life.on_uim(self, &mut props, msg).await,
-                Event::Nas(msg) => life.on_nas(self, &mut props, msg).await,
+                Event::Uim(msg) => life.on_uim(self, msg).await,
+                Event::Nas(sub, msg) => life.on_nas(self, sub, msg).await,
                 Event::Wds(msg) => life.on_wds(self, msg).await,
-                Event::Wms(msg) => life.on_wms(self, msg).await,
-                Event::Voice(msg) => life.on_voice(self, msg).await,
+                Event::Wms(sub, msg) => life.on_wms(self, sub, msg).await,
+                Event::Voice(sub, msg) => life.on_voice(self, sub, msg).await,
                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
                 Event::GnssUp(addr) => life.gnss_up(self, addr).await,
-                Event::Ims(r) => life.on_ims(self, &mut props, r).await,
+                Event::Ims(r) => life.on_ims(self, r).await,
                 Event::Routes => life.follow_routes(self).await,
                 Event::Command(Command::Restart(reply)) => {
                     if !life.calls.is_empty() {
@@ -483,10 +527,14 @@ impl Daemon<'_> {
                     let _ = reply.try_send(Ok(()));
                     break End::Restart;
                 }
-                Event::Command(c) => life.on_command(self, &mut props, c).await,
+                Event::Command(c) => life.on_command(self, c).await,
                 Event::Retry => {
                     life.retry_at = None;
                     life.connect(self).await;
+                }
+                Event::FastEnded => {
+                    life.fast_until = None;
+                    life.hold_network_mode(self).await;
                 }
                 Event::ModemGone => break End::ModemGone,
                 Event::Stop => break End::Stop,
@@ -499,9 +547,16 @@ impl Daemon<'_> {
         self.bus
             .update_location(|p| *p = LocationProps::with_state("unavailable"));
         life.end_session().await;
-        life.close_phonebook(self);
+        life.main.close_phonebook(self);
+        if let Some(second) = &mut life.second {
+            second.close_phonebook(self);
+        }
         // The modem's calls went with it.
-        life.update_calls(self, Vec::new()).await;
+        let slots: BTreeSet<u8> = life.calls.iter().map(|t| t.slot).collect();
+        for slot in slots {
+            update_calls(self, &mut life.calls, slot, Vec::new());
+        }
+        self.bus.publish_other_sim(None);
         self.publish_data(if self.settings.data_enabled {
             "connecting"
         } else {
@@ -511,12 +566,43 @@ impl Daemon<'_> {
     }
 }
 
+/// `event` at that time; never without one.
+async fn at(time: Option<Instant>, event: Event) -> Event {
+    match time {
+        Some(time) => Timer::at(time).await,
+        None => future::pending().await,
+    };
+    event
+}
+
 /// The usim on the SIM in `slot` (1-based) among `cards`, if there is one.
 fn slot_usim(cards: &[sim::Card], slot: u8) -> Option<sim::App> {
     cards
         .get(usize::from(slot).wrapping_sub(1))
         .filter(|card| card.state == sim::CARD_PRESENT)
         .and_then(|card| card.usim().cloned())
+}
+
+/// Which slots' SIMs run, as the first subscription and as the second.
+/// `usims` has the slots that hold one. The first is the chosen main SIM;
+/// where its slot is empty, the other SIM, so that a phone with one SIM
+/// works whichever slot it is in. The second runs only on a modem that keeps
+/// two SIMs on the network.
+fn arrange(usims: &[u8], settings: &Settings, dual: bool) -> (u8, Option<u8>) {
+    let used = |slot: &u8| usims.contains(slot) && *slot != settings.sim_off;
+    let main = settings.sim_slot;
+    let other = SIM_SLOTS.filter(|&slot| slot != main).find(used);
+    match other {
+        Some(other) if !used(&main) => (other, None),
+        other => (main, other.filter(|_| dual)),
+    }
+}
+
+/// The slots that hold a SIM with a usim.
+fn usim_slots(cards: &[sim::Card]) -> Vec<u8> {
+    SIM_SLOTS
+        .filter(|&slot| slot_usim(cards, slot).is_some())
+        .collect()
 }
 
 /// Runs `attempt` until the modem is ready for it. While the modem answers
@@ -551,8 +637,14 @@ where
 }
 
 /// Puts the modem online (or low power when radio is disabled) and asks for
-/// the indications dmail follows. Every step is safe to repeat.
-async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, qmi::Error)> {
+/// the indications dmail follows. Every step is safe to repeat. Returns
+/// whether the modem has 5G, and with it a mode to prefer.
+async fn configure(
+    m: &Modem,
+    main: &Line,
+    radio_enabled: bool,
+    preferred_mode: network::PreferredMode,
+) -> Result<bool, (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
@@ -565,22 +657,26 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .await
             .map_err(|e| ("going low power", e))?;
     }
-    // Until IMS registers: see DESIGN.md, Boot, step 4.
-    network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
-        .await
-        .map_err(|e| ("voice preference", e))?;
-    network::report_changes(&m.nas)
-        .await
-        .map_err(|e| ("NAS indications", e))?;
-    voice::report_calls(&m.voice)
-        .await
-        .map_err(|e| ("call events", e))?;
-    wms::report_new_messages(&m.wms)
-        .await
-        .map_err(|e| ("SMS events", e))?;
+    let has_nr = match modem::has_nr(&m.dms).await {
+        Err(e) if e.not_ready() => return Err(("modem capabilities", e)),
+        Err(e) => {
+            log(format!("modem capabilities: {e}"));
+            false
+        }
+        Ok(has_nr) => has_nr,
+    };
+    // The modem keeps the mode while only dmail starts over.
+    if has_nr && let Err(e) = network::set_mode_preference(&main.nas, preferred_mode).await {
+        if e.not_ready() {
+            return Err(("preferred mode", e));
+        }
+        log(format!("preferred mode {}: {e}", preferred_mode.as_str()));
+    }
+    main.configure().await?;
     sim::report_status(&m.uim)
         .await
-        .map_err(|e| ("SIM events", e))
+        .map_err(|e| ("SIM events", e))?;
+    Ok(has_nr)
 }
 
 /// What the usim's PIN1 state means; None while it settles.
@@ -595,7 +691,10 @@ fn sim_state(usim: &sim::App) -> Option<Sim> {
 /// A call the modem lists, as dmail follows it.
 #[derive(Clone)]
 pub(crate) struct Tracked {
+    /// With its id on the bus.
     pub(crate) call: voice::Call,
+    /// The slot of the SIM it is on.
+    pub(crate) slot: u8,
     /// Unix times it first showed and connected (0 until then).
     pub(crate) started: i64,
     pub(crate) connected: i64,
@@ -627,11 +726,11 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
         (false, false, _) => "unanswered",
     };
     let times = (t.started, t.connected, now());
-    let logged = d
-        .store
-        .lock()
-        .unwrap()
-        .log_call(&t.call.number, t.call.incoming, outcome, times);
+    let logged =
+        d.store
+            .lock()
+            .unwrap()
+            .log_call(&t.call.number, t.call.incoming, outcome, t.slot, times);
     match logged {
         Ok(Some(id)) => d.bus.call_logged(id),
         Ok(None) => {}
@@ -639,13 +738,21 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
     }
 }
 
-/// Takes the modem's list of calls: publishes Voice1.Calls, and logs each
-/// call that ended or left the list, with CallEnded.
-pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec<voice::Call>) {
-    let mut kept = Vec::new();
+/// Takes the modem's list of calls on the SIM in `slot`, leaving the other
+/// SIM's alone: publishes Voice1.Calls, and logs each call that ended or left
+/// the list, with CallEnded.
+pub(crate) fn update_calls(
+    d: &Daemon<'_>,
+    calls: &mut Vec<Tracked>,
+    slot: u8,
+    listed: Vec<voice::Call>,
+) {
+    let (mut kept, calls_here): (Vec<_>, Vec<_>) = std::mem::take(calls)
+        .into_iter()
+        .partition(|t| t.slot != slot);
     let mut ended = Vec::new();
     for mut call in listed {
-        let was = calls.iter().find(|t| t.call.id == call.id);
+        let was = calls_here.iter().find(|t| t.call.id == call.id);
         if call.number.is_empty() {
             call.number = was.map(|t| t.call.number.clone()).unwrap_or_default();
         }
@@ -660,6 +767,7 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
             started: was.map_or_else(now, |t| t.started),
             connected,
             declined: was.is_some_and(|t| t.declined),
+            slot,
             call,
         };
         match tracked.call.state {
@@ -668,7 +776,7 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
             _ => kept.push(tracked),
         }
     }
-    for t in calls.iter() {
+    for t in &calls_here {
         let gone = |list: &[Tracked]| list.iter().all(|k| k.call.id != t.call.id);
         if gone(&kept) && gone(&ended) {
             log(format!("call {}: ended", t.call.id));
@@ -676,7 +784,8 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         }
     }
     *calls = kept;
-    d.bus.publish_calls(calls.iter().map(bus_call).collect());
+    d.bus
+        .publish_calls(calls.iter().map(|t| (bus_call(t), t.slot)).collect());
     for t in &ended {
         d.bus.call_ended(&bus_call(t));
         log_call(d, t);
@@ -790,7 +899,7 @@ async fn modem_restarted() {
 fn forward(
     ex: &LocalExecutor<'static>,
     client: Rc<Client>,
-    wrap: fn(Message) -> Event,
+    wrap: impl Fn(Message) -> Event + 'static,
     tx: Sender<Event>,
 ) -> Task<()> {
     ex.spawn(async move {
@@ -956,29 +1065,52 @@ fn watch_routes(ex: &LocalExecutor<'static>, routes: RouteWatch, tx: Sender<Even
     })
 }
 
+/// What the SIMs share, and the main SIM's data.
 struct Modem {
     dms: Rc<Client>,
     uim: Rc<Client>,
-    nas: Rc<Client>,
     wds: Rc<Client>,
-    wms: Rc<Client>,
     dpm: Rc<Client>,
     wda: Rc<Client>,
+    services: HashMap<u32, Addr>,
+}
+
+/// One SIM in use, on one of the modem's subscriptions.
+struct Line {
+    sub: Subscription,
+    uim: Rc<Client>,
+    /// These speak for the subscription: see `Subscription::bind`.
+    dms: Rc<Client>,
+    nas: Rc<Client>,
+    wms: Rc<Client>,
     voice: Rc<Client>,
+    sim: Sim,
+    /// With its slot. Modem1's for the main SIM.
+    props: ModemProps,
+    /// The country code of the network it is on.
+    mcc: Option<u16>,
+    /// While the SIM is open.
+    phonebook: Option<Phonebook>,
+    _tasks: Vec<Task<()>>,
 }
 
 /// What dmail holds for one life of the modem.
 struct Life {
     m: Modem,
+    /// The main SIM's.
+    main: Line,
+    /// The other SIM's, while both run.
+    second: Option<Line>,
+    /// The modem keeps two SIMs on the network.
+    dual: bool,
+    /// The SIMs to run changed during a call: they change once it ends.
+    rearrange: bool,
     netlink: Netlink,
     endpoint: data::Endpoint,
     /// The data port's framing, from the device file.
     qmap: Qmap,
-    sim: Sim,
     /// Registered with packet service attached.
     attached: bool,
-    /// The country code of the network the phone is on.
-    mcc: Option<u16>,
     /// The data port is open and framed; once per modem life.
     port_ready: bool,
     apn: Option<String>,
@@ -986,20 +1118,24 @@ struct Life {
     session: Option<u32>,
     retry: Duration,
     retry_at: Option<Instant>,
+    /// The main SIM changed: until it attached, or then, it registers on 4G
+    /// and 5G alone. See DESIGN.md, Dual SIM.
+    fast_until: Option<Instant>,
     /// The network refused packet service: no retries until it attaches again.
     refused: bool,
     /// The session's DNS servers, and whether resolved sends every lookup to
     /// them (None until it was told).
-    dns: Vec<std::net::Ipv4Addr>,
+    dns: Vec<std::net::IpAddr>,
     dns_default: Option<bool>,
-    /// The modem's calls.
+    /// The running session's IP family: data::IPV4, or data::IPV6 where
+    /// the network refuses IPv4 on the APN.
+    family: u8,
+    /// The modem's calls, on either SIM.
     calls: Vec<Tracked>,
     ims: Registration,
     /// The modem's GNSS engine, if it has one.
     gnss: Option<Gnss>,
     events: Sender<Event>,
-    /// The open SIM's.
-    phonebook: Option<Phonebook>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -1163,33 +1299,129 @@ async fn refresh_xtra(addr: Addr, dir: PathBuf) -> Result<Option<String>, String
     )))
 }
 
-impl Life {
-    /// Opens the primary provisioning session on the chosen slot's SIM and
-    /// reads whether it wants a PIN. A session on another slot ends first, so
-    /// SMS and data never go out on the SIM the user did not choose.
-    async fn open_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<(), String> {
-        let slot = d.settings.sim_slot;
-        let status = sim::card_status(&self.m.uim)
-            .await
-            .map_err(qmi_error("SIM status"))?;
-        // Best effort: some modems answer Internal, and the activation
-        // below names the slot again whatever this did.
-        if status.primary.is_some_and(|s| s != slot)
-            && let Err(e) = sim::deactivate(&self.m.uim, sim::SESSION_PRIMARY_GW).await
-        {
-            log(format!("ending the SIM session: {e}"));
-        }
-        let Some(mut usim) = slot_usim(&status.cards, slot) else {
-            self.sim = Sim::Missing;
-            return Ok(());
-        };
-        // A second SIM can run as subscription 2; it becomes the primary.
-        if status.secondary == Some(slot) {
-            sim::deactivate(&self.m.uim, sim::SESSION_SECONDARY_GW)
+/// The slot of the SIM the AT and SIT backends run: neither reaches the
+/// other one yet. See DESIGN.md, Dual SIM.
+pub(crate) const ONE_SLOT: u8 = 1;
+
+/// Those backends' answer to choosing the main SIM, or using a SIM or not.
+pub(crate) fn one_sim(slot: u8, used: bool) -> Result<(), Error> {
+    if slot == ONE_SLOT && used {
+        return Ok(());
+    }
+    Err(Error::NotSupported(format!(
+        "only the SIM in slot {ONE_SLOT} works on this modem"
+    )))
+}
+
+fn not_used(slot: u8) -> Error {
+    Error::NotReady(format!("the SIM in slot {slot} is not in use"))
+}
+
+impl Line {
+    /// Clients of their own for the second subscription, bound to it.
+    async fn second(m: &Modem, slot: u8, radio_powered: bool) -> Result<Self, String> {
+        let sub = Subscription::Second;
+        let bound = async |id: u32| {
+            let client = Client::new(m.services[&id]).map_err(|e| format!("QMI client: {e}"))?;
+            let name = service::name(id).unwrap_or("?");
+            sub.bind(&client, id)
                 .await
-                .map_err(qmi_error("ending the second SIM session"))?;
+                .map_err(|e| format!("binding {name}: {e}"))?;
+            Ok::<_, String>(Rc::new(client))
+        };
+        Ok(Self {
+            sub,
+            uim: m.uim.clone(),
+            dms: bound(service::DMS).await?,
+            nas: bound(service::NAS).await?,
+            wms: bound(service::WMS).await?,
+            voice: bound(service::VOICE).await?,
+            sim: Sim::Missing,
+            props: ModemProps {
+                radio_powered,
+                ..ModemProps::starting(slot)
+            },
+            mcc: None,
+            phonebook: None,
+            _tasks: Vec::new(),
+        })
+    }
+
+    /// Names the first subscription on the main SIM's clients, which speak
+    /// for it unbound while it is the only one.
+    async fn bind(&self) -> Result<(), qmi::Error> {
+        self.sub.bind(&self.nas, service::NAS).await?;
+        self.sub.bind(&self.wms, service::WMS).await?;
+        self.sub.bind(&self.voice, service::VOICE).await
+    }
+
+    /// Sets what registration starts from and asks for the indications dmail
+    /// follows. Safe to repeat.
+    async fn configure(&self) -> Result<(), (&'static str, qmi::Error)> {
+        // Until IMS registers: see DESIGN.md, Boot, step 4.
+        network::set_voice_preference(
+            &self.nas,
+            network::DATA_CENTRIC,
+            network::VOICE_CS_PREFERRED,
+        )
+        .await
+        .map_err(|e| ("voice preference", e))?;
+        network::report_changes(&self.nas)
+            .await
+            .map_err(|e| ("NAS indications", e))?;
+        voice::report_calls(&self.voice)
+            .await
+            .map_err(|e| ("call events", e))?;
+        wms::report_new_messages(&self.wms)
+            .await
+            .map_err(|e| ("SMS events", e))
+    }
+
+    /// Passes its clients' indications on as events.
+    fn follow(&mut self, ex: &LocalExecutor<'static>, tx: &Sender<Event>) {
+        let sub = self.sub;
+        self._tasks.extend([
+            forward(
+                ex,
+                self.nas.clone(),
+                move |m| Event::Nas(sub, m),
+                tx.clone(),
+            ),
+            forward(
+                ex,
+                self.wms.clone(),
+                move |m| Event::Wms(sub, m),
+                tx.clone(),
+            ),
+            forward(
+                ex,
+                self.voice.clone(),
+                move |m| Event::Voice(sub, m),
+                tx.clone(),
+            ),
+        ]);
+    }
+
+    /// Logs, naming the SIM when it is not the main one.
+    fn log(&self, what: impl std::fmt::Display) {
+        match self.sub {
+            Subscription::First => log(what),
+            Subscription::Second => log(format!("SIM {}: {what}", self.props.sim_slot)),
         }
-        sim::activate(&self.m.uim, slot, &usim.aid)
+    }
+
+    fn publish(&self, d: &Daemon<'_>) {
+        match self.sub {
+            Subscription::First => d.publish_modem(&self.props),
+            Subscription::Second => d.bus.publish_other_sim(Some(&self.props)),
+        }
+    }
+
+    /// Opens the provisioning session on `usim` and reads whether it wants a
+    /// PIN.
+    async fn open_sim(&mut self, mut usim: sim::App) -> Result<(), String> {
+        let slot = self.props.sim_slot;
+        sim::activate(&self.uim, self.sub.session(), slot, &usim.aid)
             .await
             .map_err(qmi_error("SIM session"))?;
         // The PIN state settles a moment after the session opens.
@@ -1198,75 +1430,19 @@ impl Life {
                 break;
             }
             Timer::after(Duration::from_secs(1)).await;
-            usim = self.usim(slot).await?.unwrap_or(usim);
+            let status = sim::card_status(&self.uim)
+                .await
+                .map_err(qmi_error("SIM status"))?;
+            usim = slot_usim(&status.cards, slot).unwrap_or(usim);
         }
-        props.pin_retries = usim.pin1_retries.into();
+        self.props.pin_retries = usim.pin1_retries.into();
         self.sim = sim_state(&usim).unwrap_or(Sim::Ready);
         Ok(())
     }
 
-    /// The usim on the SIM in `slot` (1-based), if there is one.
-    async fn usim(&self, slot: u8) -> Result<Option<sim::App>, String> {
-        let status = sim::card_status(&self.m.uim)
-            .await
-            .map_err(qmi_error("SIM status"))?;
-        Ok(slot_usim(&status.cards, slot))
-    }
-
-    /// Follows the modem's card status: a PIN entered elsewhere, a SIM taken
-    /// out or put in.
-    async fn on_uim(&mut self, d: &Daemon<'_>, props: &mut ModemProps, msg: Message) {
-        if msg.id != sim::CARD_STATUS_IND {
-            return;
-        }
-        let status = match sim::parse_status_indication(&msg) {
-            Ok(status) => status,
-            Err(e) => return log(format!("SIM status: {e}")),
-        };
-        let usim = slot_usim(&status.cards, d.settings.sim_slot);
-        let was = self.sim;
-        let now = match &usim {
-            None => Sim::Missing,
-            // A SIM just put in needs its session opened first.
-            Some(_) if was == Sim::Missing => {
-                if let Err(e) = self.open_sim(d, props).await {
-                    log(e);
-                }
-                self.sim
-            }
-            Some(usim) => {
-                props.pin_retries = usim.pin1_retries.into();
-                sim_state(usim).unwrap_or(was)
-            }
-        };
-        self.sim = now;
-        if now == was {
-            d.publish_modem(props);
-            return;
-        }
-        if now == Sim::Ready {
-            self.sim_ready(d, props).await;
-        } else {
-            props.number.clear();
-            self.close_phonebook(d);
-            self.end_session().await;
-            self.refresh_network(d, props).await;
-            self.connect(d).await;
-        }
-    }
-
-    /// What follows the SIM becoming usable.
-    async fn sim_ready(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
-        self.open_phonebook(d);
-        self.read_number(props).await;
-        self.refresh_network(d, props).await;
-        self.import_stored(d).await;
-        self.connect(d).await;
-    }
-
     /// Reads the SIM that just opened.
     fn open_phonebook(&mut self, d: &Daemon<'_>) {
-        let files = sim::SimFiles(self.m.uim.clone());
+        let files = sim::SimFiles(self.uim.clone(), self.sub);
         self.phonebook = Some(Phonebook::open(d.ex, d.bus.clone(), files));
         d.bus.contacts_changed();
     }
@@ -1278,108 +1454,557 @@ impl Life {
         }
     }
 
-    /// The open SIM's own number, for Modem1.Number.
-    async fn read_number(&self, props: &mut ModemProps) {
-        props.number = match modem::msisdn(&self.m.dms).await {
+    /// The open SIM's own number, for Number.
+    async fn read_number(&mut self) {
+        self.props.number = match modem::msisdn(&self.dms).await {
             Ok(number) => number.unwrap_or_default(),
             Err(e) => {
-                log(format!("own number: {e}"));
+                self.log(format!("own number: {e}"));
                 String::new()
             }
         };
     }
 
-    /// Reads registration, and the signal when the radio changed; publishes
-    /// Modem1.
-    async fn refresh_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
-        props.radio_powered = d.settings.radio_enabled;
-        if !d.settings.radio_enabled {
-            props.state = "off".into();
-            props.technology = "none".into();
-            props.signal = 0;
-            props.operator.clear();
-            props.roaming = false;
-            props.attached = false;
-            self.mcc = None;
-            self.attached = false;
-            d.publish_modem(props);
-            return;
-        }
-        match network::serving(&self.m.nas).await {
-            Ok(s) => {
-                let technology = match network::shown_technology(&self.m.nas, &s).await {
-                    Ok(technology) => technology,
-                    Err(e) => {
-                        log(format!("system info: {e}"));
-                        s.technology()
-                    }
-                }
-                .as_str();
-                let radio_changed = technology != props.technology;
-                let was = (props.state.clone(), props.technology.clone(), self.attached);
-                props.technology = technology.into();
-                props.operator = match &s.plmn {
-                    Some((_, _, name)) if s.registered() => name.clone(),
-                    _ => String::new(),
-                };
-                self.mcc = s.plmn.as_ref().filter(|_| s.registered()).map(|p| p.0);
-                props.roaming = s.registered() && s.roaming.unwrap_or(false);
-                props.state = match self.sim {
-                    Sim::Missing => "no-sim",
-                    Sim::Locked => "locked",
-                    Sim::Ready if s.registered() => "registered",
-                    Sim::Ready => "searching",
-                }
-                .into();
-                let attached = s.registered() && s.packet_attached();
-                if attached && !self.attached {
-                    // Attached again: retry at once, with fresh backoff.
-                    self.refused = false;
-                    self.retry = FIRST_RETRY;
-                    self.retry_at = Some(Instant::now());
-                }
-                self.attached = attached;
-                props.attached = attached;
-                if was != (props.state.clone(), technology.into(), attached) {
-                    let packet = if attached { "attached" } else { "detached" };
-                    log(format!(
-                        "network: {}, {technology}, packet service {packet}",
-                        props.state
-                    ));
-                }
-                if radio_changed {
-                    props.signal = match network::signal(&self.m.nas).await {
-                        Ok(signal) => signal.unwrap_or(0),
-                        Err(e) => {
-                            log(format!("signal: {e}"));
-                            0
-                        }
-                    };
-                }
-            }
-            Err(e) => log(format!("serving system: {e}")),
-        }
-        d.publish_modem(props);
+    /// Takes in what the SIM and the modem stored while dmail was not
+    /// listening.
+    fn import_stored(&self, d: &Daemon<'_>) -> impl Future<Output = ()> + 'static {
+        let (bus, store) = (d.bus.clone(), d.store.clone());
+        import_stored(bus, store, self.wms.clone(), self.props.sim_slot)
     }
 
-    async fn on_nas(&mut self, d: &Daemon<'_>, props: &mut ModemProps, msg: Message) {
+    /// Reads registration, and the signal when the radio changed; publishes
+    /// it. Whether packet service is attached.
+    async fn refresh_network(&mut self, d: &Daemon<'_>) -> bool {
+        self.props.radio_powered = d.settings.radio_enabled;
+        if !d.settings.radio_enabled {
+            self.props.state = "off".into();
+            self.props.technology = "none".into();
+            self.props.signal = 0;
+            self.props.operator.clear();
+            self.props.roaming = false;
+            self.props.attached = false;
+            self.mcc = None;
+            self.publish(d);
+            return false;
+        }
+        let serving = match self.sub {
+            Subscription::First => network::serving(&self.nas).await,
+            Subscription::Second => network::second_serving(&self.nas).await,
+        };
+        match serving {
+            Ok(s) => self.take_serving(&s).await,
+            Err(e) => self.log(format!("serving system: {e}")),
+        }
+        self.publish(d);
+        self.props.attached
+    }
+
+    async fn take_serving(&mut self, s: &network::Serving) {
+        let technology = match network::shown_technology(&self.nas, s).await {
+            Ok(technology) => technology,
+            Err(e) => {
+                self.log(format!("system info: {e}"));
+                s.technology()
+            }
+        }
+        .as_str();
+        self.mcc = s.plmn.as_ref().filter(|_| s.registered()).map(|p| p.0);
+        let props = &mut self.props;
+        let radio_changed = technology != props.technology;
+        let was = (
+            props.state.clone(),
+            props.technology.clone(),
+            props.attached,
+        );
+        props.technology = technology.into();
+        props.operator = match &s.plmn {
+            Some((_, _, name)) if s.registered() => name.clone(),
+            _ => String::new(),
+        };
+        props.roaming = s.registered() && s.roaming.unwrap_or(false);
+        props.state = match self.sim {
+            Sim::Missing => "no-sim",
+            Sim::Locked => "locked",
+            Sim::Ready if s.registered() => "registered",
+            Sim::Ready => "searching",
+        }
+        .into();
+        props.attached = s.registered() && s.packet_attached();
+        let (state, attached) = (props.state.clone(), props.attached);
+        if was != (state.clone(), technology.into(), attached) {
+            let packet = if attached { "attached" } else { "detached" };
+            self.log(format!(
+                "network: {state}, {technology}, packet service {packet}"
+            ));
+        }
+        if radio_changed {
+            self.props.signal = match network::signal(&self.nas).await {
+                Ok(signal) => signal.unwrap_or(0),
+                Err(e) => {
+                    self.log(format!("signal: {e}"));
+                    0
+                }
+            };
+        }
+    }
+
+    /// One PIN attempt. The PIN goes no further than the modem. Publishes
+    /// nothing: the caller answers first.
+    async fn unlock(&mut self, pin: String) -> Result<(), Error> {
+        if self.sim != Sim::Locked {
+            return Err(Error::NotReady("the SIM is not locked".into()));
+        }
+        let verified = sim::verify_pin1(&self.uim, self.sub.session(), pin.as_bytes()).await;
+        drop(pin);
+        let (outcome, retries) = verified.map_err(|e| Error::Failed(e.to_string()))?;
+        if let Some((left, _)) = retries {
+            self.props.pin_retries = left.into();
+        }
+        match outcome {
+            Ok(()) => {
+                self.sim = Sim::Ready;
+                Ok(())
+            }
+            Err(e) => Err(Error::WrongPin(format!(
+                "{e}; {} tries left",
+                self.props.pin_retries
+            ))),
+        }
+    }
+}
+
+impl Life {
+    fn line(&mut self, sub: Subscription) -> Option<&mut Line> {
+        match sub {
+            Subscription::First => Some(&mut self.main),
+            Subscription::Second => self.second.as_mut(),
+        }
+    }
+
+    /// The line that runs the SIM in `slot`.
+    fn line_at(&mut self, slot: u8) -> Option<&mut Line> {
+        std::iter::once(&mut self.main)
+            .chain(&mut self.second)
+            .find(|line| line.props.sim_slot == slot)
+    }
+
+    /// The voice client for a call by its bus id, and the modem's id for it.
+    fn call_line(&mut self, id: u8) -> Result<(Rc<Client>, u8), Error> {
+        let (sub, modem_id) = Subscription::of_call(id);
+        self.line(sub)
+            .map(|line| (line.voice.clone(), modem_id))
+            .ok_or_else(|| Error::InvalidArgs(format!("no call {id}")))
+    }
+
+    async fn cards(&self) -> Result<sim::Status, String> {
+        sim::card_status(&self.m.uim)
+            .await
+            .map_err(qmi_error("SIM status"))
+    }
+
+    /// Opens the primary provisioning session on the main SIM. A session on
+    /// another slot ends first, so data never goes out on the SIM the user
+    /// did not choose. Returns the slot of the SIM to run beside it.
+    async fn open_main(&mut self, d: &Daemon<'_>) -> Result<Option<u8>, String> {
+        let status = self.cards().await?;
+        let (slot, second) = arrange(&usim_slots(&status.cards), &d.settings, self.dual);
+        self.main.props.sim_slot = slot;
+        // Best effort: some modems answer Internal, and the activation
+        // below names the slot again whatever this did.
+        if status.primary.is_some_and(|s| s != slot)
+            && let Err(e) = sim::deactivate(&self.m.uim, sim::SESSION_PRIMARY_GW).await
+        {
+            log(format!("ending the SIM session: {e}"));
+        }
+        let Some(usim) = slot_usim(&status.cards, slot) else {
+            self.main.sim = Sim::Missing;
+            return Ok(second);
+        };
+        // It can still run as the second one; it becomes the primary.
+        if status.secondary == Some(slot) {
+            sim::deactivate(&self.m.uim, sim::SESSION_SECONDARY_GW)
+                .await
+                .map_err(qmi_error("ending the second SIM session"))?;
+        }
+        self.main.open_sim(usim).await?;
+        Ok(second)
+    }
+
+    /// Runs the SIM in `slot` beside the main one, or none. A modem that
+    /// refuses runs one SIM at a time from then on.
+    async fn run_second(&mut self, d: &Daemon<'_>, slot: Option<u8>) {
+        let mut refused = false;
+        if let Some(slot) = slot {
+            match self.open_second(d, slot).await {
+                Ok(()) => return,
+                Err(e) => log(format!("one SIM at a time, SIM {slot} is not used: {e}")),
+            }
+            refused = true;
+        }
+        // One SIM on the network: a second one searching costs power.
+        if self.dual
+            && subscription::dual_standby(&self.main.nas)
+                .await
+                .unwrap_or(false)
+            && let Err(e) = subscription::set_dual_standby(&self.main.nas, false).await
+        {
+            log(format!("ending dual standby: {e}"));
+        }
+        self.dual &= !refused;
+        let status = match self.cards().await {
+            Ok(status) => status,
+            Err(e) => return log(e),
+        };
+        // Left by an earlier dmail.
+        if status.secondary.is_some()
+            && let Err(e) = sim::deactivate(&self.m.uim, sim::SESSION_SECONDARY_GW).await
+        {
+            log(format!("ending the second SIM session: {e}"));
+        }
+        self.publish_unused(d, &usim_slots(&status.cards));
+    }
+
+    /// Publishes a SIM in the phone that is not used, or that there is none.
+    fn publish_unused(&self, d: &Daemon<'_>, usims: &[u8]) {
+        if self.second.is_some() {
+            return;
+        }
+        let main = self.main.props.sim_slot;
+        let unused = usims.iter().find(|&&slot| slot != main);
+        let props = unused.map(|&slot| ModemProps::disabled(slot));
+        d.bus.publish_other_sim(props.as_ref());
+    }
+
+    /// Puts the SIM in `slot` on the network as the second subscription.
+    /// What its registration starts from is set before its session opens. An
+    /// error when the modem runs no second one; a SIM that cannot be opened
+    /// yet is tried again on its next status indication.
+    async fn open_second(&mut self, d: &Daemon<'_>, slot: u8) -> Result<(), String> {
+        log(format!(
+            "running the SIM in slot {slot} beside the main one"
+        ));
+        let mut line = Line::second(&self.m, slot, d.settings.radio_enabled).await?;
+        if !modem::imei_valid(&line.dms)
+            .await
+            .map_err(qmi_error("IMEI"))?
+        {
+            return Err("the modem has no IMEI for it".into());
+        }
+        self.main
+            .bind()
+            .await
+            .map_err(qmi_error("binding the main SIM's clients"))?;
+        subscription::set_dual_standby(&self.main.nas, true)
+            .await
+            .map_err(qmi_error("dual standby"))?;
+        when_ready(|| line.configure())
+            .await
+            .map_err(|(step, e)| format!("{step}: {e}"))?;
+        line.follow(d.ex, &self.events);
+        line.publish(d);
+        let opened = async {
+            let status = self.cards().await?;
+            if status.secondary.is_some_and(|s| s != slot)
+                && let Err(e) = sim::deactivate(&self.m.uim, line.sub.session()).await
+            {
+                line.log(format!("ending the old SIM session: {e}"));
+            }
+            match slot_usim(&status.cards, slot) {
+                Some(usim) => line.open_sim(usim).await,
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = opened.await {
+            line.log(e);
+        }
+        let ready = line.sim == Sim::Ready;
+        self.second = Some(line);
+        if ready {
+            self.sim_ready(d, Subscription::Second).await;
+        } else {
+            self.refresh_network(d, Subscription::Second).await;
+        }
+        self.read_calls(d, Subscription::Second).await;
+        Ok(())
+    }
+
+    /// Takes the second SIM off the network.
+    async fn close_second(&mut self, d: &Daemon<'_>) {
+        let Some(mut line) = self.second.take() else {
+            return;
+        };
+        line.log("no longer in use");
+        line.close_phonebook(d);
+        d.bus.publish_other_sim(None);
+        if let Err(e) = sim::deactivate(&self.m.uim, line.sub.session()).await {
+            line.log(format!("ending its session: {e}"));
+        }
+    }
+
+    /// Makes the SIM in `slot` the main one, for `rearrange_now` to apply.
+    async fn choose_main(&mut self, d: &mut Daemon<'_>, slot: u8) -> Result<(), Error> {
+        self.check_choice(slot).await?;
+        d.set_sim_slot(slot);
+        if d.settings.sim_off == slot {
+            d.set_sim_off(0);
+        }
+        Ok(())
+    }
+
+    /// Whether the SIM in `slot` is used, for `rearrange_now` to apply.
+    async fn choose_used(&mut self, d: &mut Daemon<'_>, slot: u8, used: bool) -> Result<(), Error> {
+        let slots = self.check_choice(slot).await?;
+        if used {
+            if !self.dual && slot != self.main.props.sim_slot {
+                return Err(Error::NotSupported(
+                    "this modem runs one SIM at a time".into(),
+                ));
+            }
+            if d.settings.sim_off == slot {
+                d.set_sim_off(0);
+            }
+            return Ok(());
+        }
+        let Some(other) = slots.into_iter().find(|&s| s != slot) else {
+            return Err(Error::NotSupported("it is the only SIM".into()));
+        };
+        d.set_sim_off(slot);
+        if d.settings.sim_slot == slot {
+            d.set_sim_slot(other);
+        }
+        Ok(())
+    }
+
+    /// The slots that hold SIMs, `slot` among them; an error otherwise, and
+    /// during a call.
+    async fn check_choice(&self, slot: u8) -> Result<Vec<u8>, Error> {
+        if !self.calls.is_empty() {
+            return Err(Error::NotReady("a call is on".into()));
+        }
+        let status = self.cards().await.map_err(Error::Failed)?;
+        let slots = usim_slots(&status.cards);
+        if slots.contains(&slot) {
+            Ok(slots)
+        } else {
+            Err(Error::NotReady(format!("there is no SIM in slot {slot}")))
+        }
+    }
+
+    /// The slots of the SIMs that run.
+    fn running(&self) -> (u8, Option<u8>) {
+        let second = self.second.as_ref().map(|line| line.props.sim_slot);
+        (self.main.props.sim_slot, second)
+    }
+
+    /// Runs the SIMs the settings and the slots call for now. During a call
+    /// it waits for the end.
+    async fn rearrange_now(&mut self, d: &Daemon<'_>) {
+        self.rearrange = !self.calls.is_empty();
+        if self.rearrange {
+            return;
+        }
+        let status = match self.cards().await {
+            Ok(status) => status,
+            Err(e) => return log(e),
+        };
+        let (main, second) = arrange(&usim_slots(&status.cards), &d.settings, self.dual);
+        if (main, second) == self.running() {
+            return;
+        }
+        self.close_second(d).await;
+        if main != self.main.props.sim_slot {
+            self.switch_main(d, main).await;
+        }
+        self.run_second(d, second).await;
+    }
+
+    /// Moves mobile data to the SIM in `slot`.
+    async fn switch_main(&mut self, d: &Daemon<'_>, slot: u8) {
+        log(format!("moving to the SIM in slot {slot}"));
+        self.end_session().await;
+        // A refusal was the old SIM's; packet service stays attached through
+        // the switch, so nothing else would clear it.
+        self.refused = false;
+        self.retry = FIRST_RETRY;
+        self.apn = None;
+        self.main.sim = Sim::Missing;
+        self.main.close_phonebook(d);
+        self.main.props.number.clear();
+        self.attached = false;
+        if let Err(e) = self.open_main(d).await {
+            log(e);
+        }
+        // One that waits for its PIN does not register yet.
+        self.fast_until = (self.main.sim == Sim::Ready).then(|| Instant::now() + FAST_WAIT);
+        self.hold_network_mode(d).await;
+        self.start_main(d).await;
+    }
+
+    /// Follows the main SIM from its opening on.
+    async fn start_main(&mut self, d: &Daemon<'_>) {
+        if self.main.sim == Sim::Ready {
+            self.sim_ready(d, Subscription::First).await;
+        } else {
+            self.refresh_network(d, Subscription::First).await;
+            self.connect(d).await;
+        }
+    }
+
+    /// Follows the modem's card status: a PIN entered elsewhere, a SIM taken
+    /// out or put in, which can change which SIMs run.
+    async fn on_uim(&mut self, d: &Daemon<'_>, msg: Message) {
+        if msg.id != sim::CARD_STATUS_IND {
+            return;
+        }
+        let status = match sim::parse_status_indication(&msg) {
+            Ok(status) => status,
+            Err(e) => return log(format!("SIM status: {e}")),
+        };
+        let usims = usim_slots(&status.cards);
+        if arrange(&usims, &d.settings, self.dual) != self.running() {
+            return self.rearrange_now(d).await;
+        }
+        self.publish_unused(d, &usims);
+        for sub in [Subscription::First, Subscription::Second] {
+            self.follow_sim(d, sub, &status.cards).await;
+        }
+    }
+
+    async fn follow_sim(&mut self, d: &Daemon<'_>, sub: Subscription, cards: &[sim::Card]) {
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        let was = line.sim;
+        let now = match slot_usim(cards, line.props.sim_slot) {
+            None => Sim::Missing,
+            // A SIM just put in needs its session opened first.
+            Some(usim) if was == Sim::Missing => {
+                if let Err(e) = line.open_sim(usim).await {
+                    line.log(e);
+                }
+                line.sim
+            }
+            Some(usim) => {
+                line.props.pin_retries = usim.pin1_retries.into();
+                sim_state(&usim).unwrap_or(was)
+            }
+        };
+        line.sim = now;
+        if now == was {
+            line.publish(d);
+        } else if now == Sim::Ready {
+            self.sim_ready(d, sub).await;
+        } else {
+            line.props.number.clear();
+            line.close_phonebook(d);
+            if sub == Subscription::First {
+                self.end_session().await;
+            }
+            self.refresh_network(d, sub).await;
+            if sub == Subscription::First {
+                self.connect(d).await;
+            }
+        }
+    }
+
+    /// What follows a SIM becoming usable.
+    async fn sim_ready(&mut self, d: &Daemon<'_>, sub: Subscription) {
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        line.open_phonebook(d);
+        line.read_number().await;
+        let import = line.import_stored(d);
+        if sub == Subscription::Second {
+            // Beside the rest: a SIM's storage can take many seconds, and
+            // the main SIM's calls and data do not wait for it.
+            line._tasks.push(d.ex.spawn(import));
+            self.refresh_network(d, sub).await;
+            return;
+        }
+        self.refresh_network(d, sub).await;
+        import.await;
+        self.connect(d).await;
+    }
+
+    async fn refresh_networks(&mut self, d: &Daemon<'_>) {
+        for sub in [Subscription::First, Subscription::Second] {
+            self.refresh_network(d, sub).await;
+        }
+    }
+
+    /// Reads a SIM's registration and publishes it. Mobile data follows the
+    /// main one's.
+    async fn refresh_network(&mut self, d: &Daemon<'_>, sub: Subscription) {
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        let attached = line.refresh_network(d).await;
+        if sub == Subscription::Second {
+            return;
+        }
+        if attached && !self.attached {
+            // Attached again: retry at once, with fresh backoff.
+            self.refused = false;
+            self.retry = FIRST_RETRY;
+            self.retry_at = Some(Instant::now());
+            self.fast_until = None;
+            self.hold_network_mode(d).await;
+        }
+        self.attached = attached;
+    }
+
+    /// Sets the user's network mode again where the modem lost it, as it does
+    /// when a SIM opens; without 2G and 3G until `fast_until`.
+    async fn hold_network_mode(&self, d: &Daemon<'_>) {
+        // Empty on a modem without 5G, which has no mode to prefer.
+        if self.main.props.preferred_mode.is_empty() {
+            return;
+        }
+        let nas = &self.main.nas;
+        let mode = network::PreferredMode::from_code(d.settings.preferred_mode);
+        let held = async {
+            let had = network::mode_preference(nas).await?;
+            let mask = match self.fast_until {
+                Some(_) => mode.fast_mask(),
+                None => mode.apply_to_mask(had),
+            };
+            if had != Some(mask) {
+                network::set_mode_mask(nas, mask).await?;
+            }
+            Ok::<_, qmi::Error>((had, mask))
+        };
+        match held.await {
+            Ok((had, mask)) if had == Some(mask) => {}
+            Ok((had, mask)) => log(format!(
+                "network mode was 0x{:04x}; set to 0x{mask:04x}",
+                had.unwrap_or(0)
+            )),
+            Err(e) => log(format!("preferred mode {}: {e}", mode.as_str())),
+        }
+    }
+
+    async fn on_nas(&mut self, d: &Daemon<'_>, sub: Subscription, msg: Message) {
+        let Some(line) = self.line(sub) else {
+            return;
+        };
         match msg.id {
             network::NETWORK_REJECT => {
                 let Some(r) = network::parse_reject(&msg) else {
                     return;
                 };
-                log(format!(
+                line.log(format!(
                     "network reject: radio {} domain {} cause {} ({})",
                     r.radio,
                     r.domain,
                     r.cause,
                     r.cause_name()
                 ));
-                props.last_reject = (r.to_string(), now());
-                d.publish_modem(props);
+                line.props.last_reject = (r.to_string(), now());
+                line.publish(d);
                 // See DESIGN.md, Open: the modem will not ask again until the
                 // radio cycles.
-                if r.domain >= 2 && PS_REFUSED.contains(&r.cause) {
+                if sub == Subscription::First && r.domain >= 2 && PS_REFUSED.contains(&r.cause) {
                     self.refused = true;
                     self.retry_at = None;
                     if d.settings.data_enabled && self.session.is_none() {
@@ -1391,26 +2016,37 @@ impl Life {
                 if !d.settings.radio_enabled {
                     return;
                 }
-                if let Some(signal) = network::parse_signal(&msg).filter(|&s| s != props.signal) {
-                    props.signal = signal;
-                    d.publish_modem(props);
+                if let Some(signal) =
+                    network::parse_signal(&msg).filter(|&s| s != line.props.signal)
+                {
+                    line.props.signal = signal;
+                    line.publish(d);
                 }
             }
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
-                self.refresh_network(d, props).await;
+                self.refresh_network(d, sub).await;
             }
-            network::SELECTION_PREFERENCE => self.hold_voice_preference().await,
+            network::SELECTION_PREFERENCE => {
+                self.hold_voice_preference(sub).await;
+                if sub == Subscription::First && self.fast_until.is_some() {
+                    self.hold_network_mode(d).await;
+                }
+            }
             _ => {}
         }
     }
 
     /// VoLTE preferred while IMS is registered or trying to, 2G/3G the rest
-    /// of the time. The carrier profile loads once the SIM opens and sets
-    /// VoLTE preferred whatever IMS does: see DESIGN.md, Boot, step 4, and
-    /// VoLTE.
-    async fn hold_voice_preference(&self) {
-        let nas = &self.m.nas;
-        let want = if self.ims != Registration::Off {
+    /// of the time and always on the second SIM, which has no IMS. The
+    /// carrier profile loads once the SIM opens and sets VoLTE preferred
+    /// whatever IMS does: see DESIGN.md, Boot, step 4, and VoLTE.
+    async fn hold_voice_preference(&mut self, sub: Subscription) {
+        let ims = sub == Subscription::First && self.ims != Registration::Off;
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        let nas = &line.nas;
+        let want = if ims {
             (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
         } else {
             (network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
@@ -1418,14 +2054,14 @@ impl Life {
         match network::voice_preference(nas).await {
             Ok((Some(usage), Some(voice))) if (usage, voice) == want => {}
             Ok((usage, voice)) => {
-                log(format!(
+                line.log(format!(
                     "voice preference was usage {usage:?}, voice domain {voice:?}; setting {want:?}"
                 ));
                 if let Err(e) = network::set_voice_preference(nas, want.0, want.1).await {
-                    log(format!("voice preference: {e}"));
+                    line.log(format!("voice preference: {e}"));
                 }
             }
-            Err(e) => log(format!("voice preference: {e}")),
+            Err(e) => line.log(format!("voice preference: {e}")),
         }
     }
 
@@ -1443,24 +2079,45 @@ impl Life {
         Some(d.ex.spawn(ims::run(config, parent, self.endpoint, self.qmap, report)))
     }
 
-    async fn on_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps, r: Registration) {
+    async fn on_ims(&mut self, d: &Daemon<'_>, r: Registration) {
         if r == self.ims {
             return;
         }
         self.ims = r;
-        props.ims = r.as_str().into();
-        d.publish_modem(props);
-        self.hold_voice_preference().await;
+        self.main.props.ims = r.as_str().into();
+        self.main.publish(d);
+        self.hold_voice_preference(Subscription::First).await;
     }
 
-    async fn on_voice(&mut self, d: &Daemon<'_>, msg: Message) {
-        if msg.id == voice::ALL_CALL_STATUS_IND {
-            self.update_calls(d, voice::parse_status(&msg)).await;
+    async fn on_voice(&mut self, d: &Daemon<'_>, sub: Subscription, msg: Message) {
+        if msg.id != voice::ALL_CALL_STATUS_IND {
+            return;
+        }
+        self.update_calls(d, sub, voice::parse_status(&msg));
+        if self.rearrange && self.calls.is_empty() {
+            self.rearrange_now(d).await;
         }
     }
 
-    async fn update_calls(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
-        update_calls(d, &mut self.calls, listed);
+    /// Reads the calls a subscription has now.
+    async fn read_calls(&mut self, d: &Daemon<'_>, sub: Subscription) {
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        match voice::calls(&line.voice).await {
+            Ok(calls) => self.update_calls(d, sub, calls),
+            Err(e) => line.log(format!("calls: {e}")),
+        }
+    }
+
+    fn update_calls(&mut self, d: &Daemon<'_>, sub: Subscription, mut listed: Vec<voice::Call>) {
+        let Some(slot) = self.line(sub).map(|line| line.props.sim_slot) else {
+            return;
+        };
+        for call in &mut listed {
+            call.id = sub.call_id(call.id);
+        }
+        update_calls(d, &mut self.calls, slot, listed);
     }
 
     async fn on_wds(&mut self, d: &Daemon<'_>, msg: Message) {
@@ -1510,7 +2167,7 @@ impl Life {
             return;
         }
         d.publish_data("connecting");
-        if self.sim != Sim::Ready || !self.attached {
+        if self.main.sim != Sim::Ready || !self.attached {
             return;
         }
         self.retry_at = None;
@@ -1531,12 +2188,7 @@ impl Life {
                 self.dns = s.dns;
                 self.dns_default = None;
                 if let Ok(index) = netlink::index(LINK)
-                    && let Err(e) = resolved::set_link(
-                        d.bus.connection(),
-                        index,
-                        &self.dns.iter().map(|&a| a.into()).collect::<Vec<_>>(),
-                    )
-                    .await
+                    && let Err(e) = resolved::set_link(d.bus.connection(), index, &self.dns).await
                 {
                     log(format!("cellular DNS: {e}"));
                 }
@@ -1557,7 +2209,7 @@ impl Life {
 
     /// Starts a session; returns the settings the network gave it, with the
     /// MTU as set on the link.
-    async fn start_session(&mut self, d: &Daemon<'_>) -> Result<data::Settings, String> {
+    async fn start_session(&mut self, d: &Daemon<'_>) -> Result<Session, String> {
         let cfg = &d.device.data;
         self.open_port(d).await?;
         let apn = match &self.apn {
@@ -1587,28 +2239,66 @@ impl Life {
         data::bind_subscription(&self.m.wds, data::SUBSCRIPTION_PRIMARY)
             .await
             .map_err(qmi_error("binding the subscription"))?;
-        data::prefer_ipv4(&self.m.wds)
-            .await
-            .map_err(qmi_error("IP family"))?;
-        let started = data::start(&self.m.wds, &apn)
-            .await
-            .map_err(qmi_error("starting"))?;
-        self.session = Some(match started {
-            (Ok(handle), _) => handle,
-            (Err(e), why) => return Err(format!("refused: {e}, {why:?}")),
-        });
-        let mut s = data::settings(&self.m.wds)
-            .await
-            .map_err(qmi_error("settings"))?;
+        // IPv4 first; an IPv6-only network refuses it, and then IPv6.
+        let mut handle = None;
+        for family in [data::IPV4, data::IPV6] {
+            data::prefer(&self.m.wds, family)
+                .await
+                .map_err(qmi_error("IP family"))?;
+            let started = data::start_family(&self.m.wds, &apn, family)
+                .await
+                .map_err(qmi_error("starting"))?;
+            match started {
+                (Ok(h), _) => {
+                    self.family = family;
+                    handle = Some(h);
+                    break;
+                }
+                (Err(_), why) if family == data::IPV4 && why.ipv4_disallowed() => {
+                    log(format!("data session: {why}; trying IPv6"));
+                }
+                (Err(e), why) => return Err(format!("refused: {e}, {why:?}")),
+            }
+        }
+        self.session = handle;
+        let mut s = if self.family == data::IPV6 {
+            let s = data::settings6(&self.m.wds)
+                .await
+                .map_err(qmi_error("settings"))?;
+            Session {
+                address: s.address.into(),
+                prefix: s.prefix,
+                dns: s.dns.into_iter().map(Into::into).collect(),
+                mtu: s.mtu,
+            }
+        } else {
+            let s = data::settings(&self.m.wds)
+                .await
+                .map_err(qmi_error("settings"))?;
+            Session {
+                address: s.address.into(),
+                prefix: s.prefix,
+                dns: s.dns.into_iter().map(Into::into).collect(),
+                mtu: s.mtu,
+            }
+        };
         let mtu = s.mtu.unwrap_or(cfg.mtu_max).min(cfg.mtu_max);
         s.mtu = Some(mtu);
         self.netlink.set_up(LINK, Some(mtu)).map_err(net)?;
-        self.netlink
-            .add_address(LINK, s.address, s.prefix)
-            .map_err(net)?;
-        self.netlink
-            .add_default_route(LINK, ROUTE_METRIC)
-            .map_err(net)?;
+        match s.address {
+            IpAddr::V4(a) => {
+                self.netlink.add_address(LINK, a, s.prefix).map_err(net)?;
+                self.netlink
+                    .add_default_route(LINK, ROUTE_METRIC)
+                    .map_err(net)?;
+            }
+            IpAddr::V6(a) => {
+                self.netlink.add_address6(LINK, a, s.prefix).map_err(net)?;
+                self.netlink
+                    .add_default_route6(LINK, ROUTE_METRIC)
+                    .map_err(net)?;
+            }
+        }
         let dns: Vec<_> = s.dns.iter().map(ToString::to_string).collect();
         log(format!(
             "data session up on {apn:?}, mtu {mtu}, dns {}",
@@ -1653,7 +2343,12 @@ impl Life {
         let Ok(index) = netlink::index(LINK) else {
             return;
         };
-        let routes = match self.netlink.default_routes() {
+        let family = if self.family == data::IPV6 {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        let routes = match self.netlink.default_routes_of(family) {
             Ok(routes) => routes,
             Err(e) => return log(format!("reading routes: {e}")),
         };
@@ -1691,7 +2386,7 @@ impl Life {
                 None
             }
         };
-        match network::home_network(&self.m.nas).await {
+        match network::home_network(&self.main.nas).await {
             Ok(Some((mcc, mnc))) => {
                 log(format!("home network {mcc} {mnc}, SIM provider {spn:?}"));
                 apn::lookup(mcc, mnc, spn.as_deref()).unwrap_or_default()
@@ -1727,16 +2422,21 @@ impl Life {
 
     /// Answers first: what follows an unlock or the toggle can take as long
     /// as starting a session.
-    async fn on_command(&mut self, d: &mut Daemon<'_>, props: &mut ModemProps, command: Command) {
+    async fn on_command(&mut self, d: &mut Daemon<'_>, command: Command) {
         match command {
-            Command::UnlockPin(pin, reply) => {
-                let result = self.unlock(props, pin).await;
+            Command::UnlockPin(slot, pin, reply) => {
+                let Some(line) = self.line_at(slot) else {
+                    let _ = reply.try_send(Err(not_used(slot)));
+                    return;
+                };
+                let sub = line.sub;
+                let result = line.unlock(pin).await;
                 let unlocked = result.is_ok();
                 let _ = reply.try_send(result);
                 if unlocked {
-                    self.sim_ready(d, props).await;
+                    self.sim_ready(d, sub).await;
                 } else {
-                    d.publish_modem(props);
+                    line.publish(d);
                 }
             }
             Command::SetData(enabled, reply) => {
@@ -1765,12 +2465,44 @@ impl Life {
                 self.connect(d).await;
             }
             Command::SetRadioPower(powered, reply) => {
-                let done = self.set_radio_power(d, props, powered).await;
+                let done = self.set_radio_power(d, powered).await;
                 let changed_on = powered && done.is_ok();
                 let _ = reply.try_send(done);
                 if changed_on {
-                    self.refresh_network(d, props).await;
+                    self.refresh_networks(d).await;
                     self.connect(d).await;
+                }
+            }
+            Command::SetPreferredMode(mode, reply) => {
+                let Some(parsed) = network::PreferredMode::parse(&mode) else {
+                    let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
+                    return;
+                };
+                if self.main.props.preferred_mode.is_empty() {
+                    let _ = reply.try_send(Err(Error::NotSupported("this modem has no 5G".into())));
+                    return;
+                }
+                if !self.calls.is_empty() {
+                    let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
+                    return;
+                }
+                match network::set_mode_preference(&self.main.nas, parsed).await {
+                    Ok(mask) => {
+                        log(format!(
+                            "preferred mode set to {} (0x{mask:04x})",
+                            parsed.as_str()
+                        ));
+                        d.settings.preferred_mode = parsed.code();
+                        d.save(config::PREFERRED_MODE, parsed.code());
+                        self.main.props.preferred_mode = parsed.as_str().into();
+                        self.main.publish(d);
+                        let _ = reply.try_send(Ok(()));
+                        self.refresh_network(d, Subscription::First).await;
+                    }
+                    Err(e) => {
+                        let _ =
+                            reply.try_send(Err(Error::Failed(format!("the modem refused: {e}"))));
+                    }
                 }
             }
             Command::RestartRadio(reply) => {
@@ -1786,7 +2518,7 @@ impl Life {
                 let restarted = done.is_ok();
                 let _ = reply.try_send(done);
                 if restarted {
-                    self.refresh_network(d, props).await;
+                    self.refresh_networks(d).await;
                     self.connect(d).await;
                 }
             }
@@ -1795,26 +2527,42 @@ impl Life {
                 let _ = reply.try_send(Err(Error::Failed("not here".into())));
             }
             Command::SetSimSlot(slot, reply) => {
-                let changed = slot != d.settings.sim_slot;
-                d.set_sim_slot(slot);
-                props.sim_slot = slot;
-                let _ = reply.try_send(Ok(()));
-                if changed {
-                    self.switch_sim(d, props).await;
-                } else {
-                    d.publish_modem(props);
+                let done = self.choose_main(d, slot).await;
+                let chosen = done.is_ok();
+                let _ = reply.try_send(done);
+                if chosen {
+                    self.rearrange_now(d).await;
                 }
             }
+            Command::SetSimEnabled(slot, enabled, reply) => {
+                let done = self.choose_used(d, slot, enabled).await;
+                let chosen = done.is_ok();
+                let _ = reply.try_send(done);
+                if chosen {
+                    self.rearrange_now(d).await;
+                }
+            }
+            Command::SetCallSlot(slot, reply) => d.set_call_slot(slot, reply),
+            Command::SetMessageSlot(slot, reply) => d.set_message_slot(slot, reply),
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
             }
-            Command::Dial(number, reply) => {
-                let id = voice::dial(&self.m.voice, &number).await;
-                let _ = reply.try_send(id.map_err(call_error));
+            Command::Dial(slot, number, reply) => {
+                let done = match self.line_at(slot) {
+                    Some(line) => voice::dial(&line.voice, &number)
+                        .await
+                        .map(|id| line.sub.call_id(id))
+                        .map_err(call_error),
+                    None => Err(not_used(slot)),
+                };
+                let _ = reply.try_send(done);
             }
             Command::Answer(id, reply) => {
-                let done = voice::answer(&self.m.voice, id).await;
-                let _ = reply.try_send(done.map_err(call_error));
+                let done = match self.call_line(id) {
+                    Ok((voice, id)) => voice::answer(&voice, id).await.map_err(call_error),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.try_send(done);
             }
             Command::Hangup(id, reply) => {
                 // Marked first: the call's end can come in before the reply.
@@ -1829,14 +2577,17 @@ impl Life {
                     }
                     None => false,
                 };
-                let done = voice::end(&self.m.voice, id).await;
+                let done = match self.call_line(id) {
+                    Ok((voice, id)) => voice::end(&voice, id).await.map_err(call_error),
+                    Err(e) => Err(e),
+                };
                 if declined
                     && done.is_err()
                     && let Some(t) = self.calls.iter_mut().find(|t| t.call.id == id)
                 {
                     t.declined = false;
                 }
-                let _ = reply.try_send(done.map_err(call_error));
+                let _ = reply.try_send(done);
             }
             Command::LocationStart(name, reply) => {
                 let added = d.location.insert(name.clone());
@@ -1857,53 +2608,78 @@ impl Life {
                     log(format!("location: {e:?}"));
                 }
             }
-            Command::Contacts(request) => match &self.phonebook {
-                Some(book) => book.ask(request),
-                None => request.refuse_closed(),
-            },
+            Command::Contacts(request) => {
+                let second = self
+                    .second
+                    .as_ref()
+                    .and_then(|line| line.phonebook.as_ref());
+                phonebook::route(d.ex, self.main.phonebook.as_ref(), second, request);
+            }
             // This modem fetches no MMS.
             Command::Unlocked => {}
             Command::Hold(id, hold, reply) => {
+                // The modem holds and takes back among one SIM's calls.
+                let (sub, _) = Subscription::of_call(id);
                 let states: Vec<_> = self
                     .calls
                     .iter()
+                    .filter(|t| Subscription::of_call(t.call.id).0 == sub)
                     .map(|t| (t.call.id, t.call.state))
                     .collect();
-                let done = match voice::can_switch_hold(&states, id, hold) {
-                    Ok(()) => voice::switch_hold(&self.m.voice).await.map_err(call_error),
-                    Err(e) => Err(e),
+                let done = match (
+                    voice::can_switch_hold(&states, id, hold),
+                    self.call_line(id),
+                ) {
+                    (Ok(()), Ok((voice, _))) => {
+                        voice::switch_hold(&voice).await.map_err(call_error)
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
                 };
                 let _ = reply.try_send(done);
             }
             Command::SendDtmf(id, digits, reply) => {
-                let client = self.m.voice.clone();
+                let (voice, id) = match self.call_line(id) {
+                    Ok(call) => call,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
                 d.ex.spawn(async move {
-                    let done = voice::dtmf(&client, id, &digits).await;
+                    let done = voice::dtmf(&voice, id, &digits).await;
                     let _ = reply.try_send(done.map_err(call_error));
                 })
                 .detach();
             }
             Command::Send(id) => {
+                let message = d.store.lock().unwrap().outgoing(id);
+                let message = match message {
+                    Ok(Some(message)) => message,
+                    Ok(None) => return,
+                    Err(e) => {
+                        log(format!("SMS {id}: {e}"));
+                        return fail_send(&d.bus, &d.store, id).await;
+                    }
+                };
+                let ims = self.ims == Registration::Registered;
+                // Its SIM went since it was written: never out on another.
+                let Some(line) = self.line_at(message.slot) else {
+                    log(format!("SMS {id} not sent: {:?}", not_used(message.slot)));
+                    return fail_send(&d.bus, &d.store, id).await;
+                };
                 let report = d.settings.delivery_reports;
-                let task = send(
-                    d.bus.clone(),
-                    d.store.clone(),
-                    self.m.wms.clone(),
-                    id,
-                    report,
-                );
+                // The second SIM has no IMS.
+                let ims_first = ims && line.sub == Subscription::First;
+                let wms = line.wms.clone();
+                let (bus, store) = (d.bus.clone(), d.store.clone());
+                let task = send(bus, store, wms, id, message, report, ims_first);
                 d.ex.spawn(task).detach();
             }
         }
     }
 
     /// Turns the cellular radio off (LPM) or online.
-    async fn set_radio_power(
-        &mut self,
-        d: &mut Daemon<'_>,
-        props: &mut ModemProps,
-        powered: bool,
-    ) -> Result<(), Error> {
+    async fn set_radio_power(&mut self, d: &mut Daemon<'_>, powered: bool) -> Result<(), Error> {
         let failed = |e: qmi::Error| Error::Failed(format!("the modem refused: {e}"));
         if !powered {
             log("turning cellular radio off");
@@ -1912,26 +2688,18 @@ impl Life {
             modem::set_low_power(&self.m.dms).await.map_err(failed)?;
             d.settings.radio_enabled = false;
             d.save(config::RADIO_ENABLED, 0);
-            props.radio_powered = false;
-            props.state = "off".into();
-            props.technology = "none".into();
-            props.signal = 0;
-            props.operator.clear();
-            props.roaming = false;
-            props.attached = false;
-            props.ims = "off".into();
-            self.attached = false;
+            self.main.props.ims = "off".into();
             self.ims = Registration::Off;
-            d.publish_modem(props);
+            self.refresh_networks(d).await;
         } else {
             log("turning cellular radio on");
             modem::set_online(&self.m.dms).await.map_err(failed)?;
             d.settings.radio_enabled = true;
             d.save(config::RADIO_ENABLED, 1);
-            props.radio_powered = true;
+            self.main.props.radio_powered = true;
             self.refused = false;
             self.retry = FIRST_RETRY;
-            d.publish_modem(props);
+            self.main.publish(d);
         }
         Ok(())
     }
@@ -1951,57 +2719,14 @@ impl Life {
         Ok(())
     }
 
-    /// Moves SMS and data to the SIM in the newly chosen slot.
-    async fn switch_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
-        log(format!("moving to the SIM in slot {}", d.settings.sim_slot));
-        self.end_session().await;
-        // A refusal was the old SIM's; packet service stays attached through
-        // the switch, so nothing else would clear it.
-        self.refused = false;
-        self.retry = FIRST_RETRY;
-        self.apn = None;
-        self.sim = Sim::Missing;
-        self.close_phonebook(d);
-        props.number.clear();
-        if let Err(e) = self.open_sim(d, props).await {
-            log(e);
-        }
-        if self.sim == Sim::Ready {
-            self.sim_ready(d, props).await;
-        } else {
-            self.refresh_network(d, props).await;
-            self.connect(d).await;
-        }
-    }
-
-    /// One PIN attempt. The PIN goes no further than the modem. Publishes
-    /// nothing: the caller answers first.
-    async fn unlock(&mut self, props: &mut ModemProps, pin: String) -> Result<(), Error> {
-        if self.sim != Sim::Locked {
-            return Err(Error::NotReady("the SIM is not locked".into()));
-        }
-        let verified = sim::verify_pin1(&self.m.uim, pin.as_bytes()).await;
-        drop(pin);
-        let (outcome, retries) = verified.map_err(|e| Error::Failed(e.to_string()))?;
-        if let Some((left, _)) = retries {
-            props.pin_retries = left.into();
-        }
-        match outcome {
-            Ok(()) => {
-                self.sim = Sim::Ready;
-                Ok(())
-            }
-            Err(e) => Err(Error::WrongPin(format!(
-                "{e}; {} tries left",
-                props.pin_retries
-            ))),
-        }
-    }
-
-    async fn on_wms(&mut self, d: &Daemon<'_>, msg: Message) {
+    async fn on_wms(&mut self, d: &Daemon<'_>, sub: Subscription, msg: Message) {
         if msg.id != wms::EVENT_REPORT {
             return;
         }
+        let Some(line) = self.line(sub) else {
+            return;
+        };
+        let slot = line.props.sim_slot;
         for incoming in wms::parse_event(&msg) {
             match incoming {
                 wms::Incoming::Transferred {
@@ -2014,64 +2739,72 @@ impl Life {
                     // Stored before the ack: if dmail dies in between, the
                     // network sends it again and the store ignores the copy.
                     if format == FORMAT_GW_PP {
-                        receive(d, &tpdu, true).await;
+                        receive(&d.bus, &d.store, slot, &tpdu, true);
                     } else {
                         log(format!("ignoring an SMS in format {format}"));
                     }
-                    if ack && let Err(e) = wms::ack(&self.m.wms, transaction, on_ims).await {
+                    if ack && let Err(e) = wms::ack(&line.wms, transaction, on_ims).await {
                         log(format!("SMS ack: {e}"));
                     }
                 }
                 wms::Incoming::Stored { storage, index } => {
-                    self.read_stored(d, storage, index, true).await;
+                    let id = (storage, index);
+                    read_stored(&d.bus, &d.store, &line.wms, slot, id, true).await;
                 }
-            }
-        }
-    }
-
-    /// Reads one message the modem stored. It stays where it is: the store
-    /// ignores a PDU it already has.
-    async fn read_stored(&self, d: &Daemon<'_>, storage: u8, index: u32, announce: bool) {
-        match wms::raw_read(&self.m.wms, storage, index).await {
-            Ok((_, raw)) => match pdu::skip_smsc(&raw) {
-                Ok(tpdu) => receive(d, tpdu, announce).await,
-                Err(e) => log(format!("stored SMS {storage}/{index}: {e}")),
-            },
-            Err(e) => log(format!("reading stored SMS {storage}/{index}: {e}")),
-        }
-    }
-
-    /// Takes in what the SIM and the modem stored while dmail was not
-    /// listening, without announcing it.
-    async fn import_stored(&self, d: &Daemon<'_>) {
-        let client = &*self.m.wms;
-        for storage in [0, 1] {
-            // The SIM's storage answers a while after the SIM opens.
-            let list = move || async move {
-                wms::list(client, storage)
-                    .await
-                    .map_err(|e| ("listing stored SMS", e))
-            };
-            match when_ready(list).await {
-                Ok(indexes) => {
-                    for index in indexes {
-                        self.read_stored(d, storage, index, false).await;
-                    }
-                }
-                Err((step, e)) => log(format!("{step} in {storage}: {e}")),
             }
         }
     }
 }
 
-/// Decodes and stores one received TPDU: a message, announcing finished
-/// ones, or a status report.
-pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
+/// Reads one message the modem stored, by its storage and index. It stays
+/// where it is: the store ignores a PDU it already has.
+async fn read_stored(
+    bus: &Bus,
+    store: &Mutex<Store>,
+    wms: &Client,
+    slot: u8,
+    (storage, index): (u8, u32),
+    announce: bool,
+) {
+    match wms::raw_read(wms, storage, index).await {
+        Ok((_, raw)) => match pdu::skip_smsc(&raw) {
+            Ok(tpdu) => receive(bus, store, slot, tpdu, announce),
+            Err(e) => log(format!("stored SMS {storage}/{index}: {e}")),
+        },
+        Err(e) => log(format!("reading stored SMS {storage}/{index}: {e}")),
+    }
+}
+
+/// Takes in what the SIM in `slot` and the modem stored while dmail was not
+/// listening, without announcing it.
+async fn import_stored(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, slot: u8) {
+    let client = &*wms;
+    for storage in [0, 1] {
+        // The SIM's storage answers a while after the SIM opens.
+        let list = move || async move {
+            wms::list(client, storage)
+                .await
+                .map_err(|e| ("listing stored SMS", e))
+        };
+        match when_ready(list).await {
+            Ok(indexes) => {
+                for index in indexes {
+                    read_stored(&bus, &store, client, slot, (storage, index), false).await;
+                }
+            }
+            Err((step, e)) => log(format!("{step} in {storage}: {e}")),
+        }
+    }
+}
+
+/// Decodes and stores one TPDU received on the SIM in `slot`: a message,
+/// announcing finished ones, or a status report.
+pub(crate) fn receive(bus: &Bus, store: &Mutex<Store>, slot: u8, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
-        Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
+        Ok(pdu::Tpdu::StatusReport(r)) => return settle(bus, store, slot, &r),
         Ok(pdu::Tpdu::PortData(p)) => {
-            return port_data(&mut d.store.lock().unwrap(), tpdu, &p, now());
+            return port_data(&mut store.lock().unwrap(), tpdu, &p, now());
         }
         Err(e) => {
             log(format!("undecodable SMS: {e}"));
@@ -2080,8 +2813,8 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     };
     let now = now();
     let done = {
-        let mut store = d.store.lock().unwrap();
-        store.receive(tpdu, &m, now).and_then(|done| {
+        let mut store = store.lock().unwrap();
+        store.receive(tpdu, &m, slot, now).and_then(|done| {
             let stale = store.flush_stale_parts(now)?;
             Ok(done.into_iter().chain(stale).collect::<Vec<_>>())
         })
@@ -2089,7 +2822,7 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     match done {
         Ok(messages) if announce => {
             for (id, peer) in messages {
-                d.bus.message_received(id, &peer);
+                bus.message_received(id, &peer);
             }
         }
         Ok(_) => {}
@@ -2163,7 +2896,7 @@ pub(crate) fn port_data(store: &mut Store, tpdu: &[u8], p: &pdu::PortData, now: 
 }
 
 /// Settles a sent message's state once every part has its report.
-async fn settle(d: &Daemon<'_>, r: &pdu::StatusReport) {
+fn settle(bus: &Bus, store: &Mutex<Store>, slot: u8, r: &pdu::StatusReport) {
     log(format!(
         "status report for reference {}: status {:#04x}",
         r.reference, r.status
@@ -2171,14 +2904,13 @@ async fn settle(d: &Daemon<'_>, r: &pdu::StatusReport) {
     let Some(outcome) = r.outcome() else {
         return;
     };
-    let settled = d
-        .store
+    let settled = store
         .lock()
         .unwrap()
-        .report(&r.recipient, r.reference, outcome);
+        .report(&r.recipient, r.reference, outcome, slot);
     match settled {
         Ok(Some((id, state))) => {
-            d.bus.message_changed(id, &state);
+            bus.message_changed(id, &state);
         }
         Ok(None) => {}
         Err(e) => log(format!("storing a status report: {e}")),
@@ -2186,17 +2918,21 @@ async fn settle(d: &Daemon<'_>, r: &pdu::StatusReport) {
 }
 
 /// Sends a stored outgoing message, part by part; with `report`, every part
-/// asks for a status report.
-async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, report: bool) {
-    let message = store.lock().unwrap().outgoing(id);
-    let parts = match message {
-        Ok(Some((peer, text))) => pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
-            .map_err(|e| e.to_string()),
-        Ok(None) => return,
-        Err(e) => Err(e.to_string()),
-    };
+/// asks for a status report, and with `ims_first` goes on IMS first.
+async fn send(
+    bus: Bus,
+    store: Arc<Mutex<Store>>,
+    wms: Rc<Client>,
+    id: u64,
+    message: Outgoing,
+    report: bool,
+    ims_first: bool,
+) {
+    let reference = (now() & 0xff) as u8;
+    let parts = pdu::encode_submit(&message.peer, &message.text, reference, report)
+        .map_err(|e| e.to_string());
     let sent = match parts {
-        Ok(parts) => send_parts(&store, &wms, id, &parts, report).await,
+        Ok(parts) => send_parts(&store, &wms, id, &parts, report, ims_first).await,
         Err(e) => Err(e),
     };
     let state = match sent {
@@ -2220,9 +2956,10 @@ async fn send_parts(
     id: u64,
     parts: &[Vec<u8>],
     report: bool,
+    ims_first: bool,
 ) -> Result<(), String> {
     for part in parts {
-        match wms::raw_send(wms, part).await {
+        match wms::raw_send(wms, part, ims_first).await {
             Ok((Ok(reference), _)) => {
                 if report && let Err(e) = store.lock().unwrap().await_report(id, reference) {
                     log(format!("SMS {id}: {e}"));
@@ -2338,7 +3075,8 @@ impl Life {
     }
 
     async fn on_gnss(&mut self, d: &Daemon<'_>, msg: Message) {
-        let mcc = self.mcc;
+        let second = self.second.as_ref().and_then(|line| line.mcc);
+        let mcc = self.main.mcc.or(second);
         let Some(g) = &mut self.gnss else {
             return;
         };
@@ -2552,6 +3290,14 @@ fn forward_gnss(ex: &LocalExecutor<'static>, client: Rc<Client>, tx: Sender<Even
     })
 }
 
+/// A running session's settings, either family.
+struct Session {
+    address: IpAddr,
+    prefix: u8,
+    dns: Vec<IpAddr>,
+    mtu: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2562,6 +3308,33 @@ mod tests {
         assert!((to_68(Some(39)) - 1.518).abs() < 1e-3);
         assert!((to_68(Some(68)) - 1.0).abs() < 1e-9);
         assert_eq!(to_68(None), 1.0);
+    }
+
+    #[test]
+    fn arranges_the_sims() {
+        let settings = |sim_slot, sim_off| Settings {
+            data_enabled: true,
+            radio_enabled: true,
+            delivery_reports: false,
+            sim_slot,
+            sim_off,
+            call_slot: 0,
+            message_slot: 0,
+            wifi_location: false,
+            preferred_mode: 0,
+        };
+        // Both SIMs in: the chosen one first, the other beside it.
+        assert_eq!(arrange(&[1, 2], &settings(1, 0), true), (1, Some(2)));
+        assert_eq!(arrange(&[1, 2], &settings(2, 0), true), (2, Some(1)));
+        assert_eq!(arrange(&[1, 2], &settings(1, 0), false), (1, None));
+        assert_eq!(arrange(&[1, 2], &settings(1, 2), true), (1, None));
+        // One SIM is the main one wherever it is, and comes back to its place
+        // when the chosen one does.
+        assert_eq!(arrange(&[2], &settings(1, 0), true), (2, None));
+        assert_eq!(arrange(&[1], &settings(1, 0), true), (1, None));
+        assert_eq!(arrange(&[], &settings(2, 0), true), (2, None));
+        // A SIM turned off stays off with the other one out.
+        assert_eq!(arrange(&[2], &settings(1, 2), true), (1, None));
     }
 
     #[test]
